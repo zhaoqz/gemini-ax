@@ -14,14 +14,17 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let status = NSMenuItem(title: "正在连接 Gemini…", action: nil, keyEquivalent: "")
     private let review = NSMenuItem(title: "审核当前命令…", action: #selector(reviewCurrent), keyEquivalent: "")
     private let auto = NSMenuItem(title: "自动允许内置诊断命令", action: #selector(toggleAuto), keyEquivalent: "")
+    private let safeByDefault = NSMenuItem(title: "本地高危黑名单兜底（常规自动放行）", action: #selector(toggleSafeByDefault), keyEquivalent: "")
+    private let geminiDecision = NSMenuItem(title: "未命中规则时由 Gemini Decisions 审核", action: #selector(toggleGeminiDecision), keyEquivalent: "")
     private let jev = NSMenuItem(title: "未命中规则时由 Jev 审核", action: #selector(toggleJev), keyEquivalent: "")
     private let markedScripts = NSMenuItem(title: "自动接管 # gemini-ax:run 脚本", action: #selector(toggleMarkedScripts), keyEquivalent: "")
+    private let openDecisionLog = NSMenuItem(title: "查看决策模型调用日志…", action: #selector(openDecisionReviewLog), keyEquivalent: "")
     private let openLastLog = NSMenuItem(title: "查看上次本机脚本日志…", action: #selector(openLastScriptLog), keyEquivalent: "")
     private var monitor: Monitor?
     private var activePID: pid_t?
     private var connection = UUID()
     private var rules: ApprovalRules?
-    private var jevRequest: (id: UUID, candidate: CommandReview, task: Task<Void, Never>)?
+    private var reviewRequest: (id: UUID, provider: String, candidate: CommandReview, task: Task<Void, Never>)?
     private var approving = false
     private var runningLocalScript = false
     private var manualReviewRequested = false
@@ -49,17 +52,23 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.target = self
         review.target = self
         auto.target = self
+        safeByDefault.target = self
+        geminiDecision.target = self
         jev.target = self
         markedScripts.target = self
+        openDecisionLog.target = self
         openLastLog.target = self
         rules = try? ApprovalRules.loadOrMigrate()
         updateRuleMenu()
         auto.toolTip = "在 rules.json 的 allowedDiagnostics 里选择。"
+        safeByDefault.toolTip = "仅拦截高危命令（sudo、非临时目录 rm -rf、git push --force、管道执行远端脚本、读取密钥等），其余常规命令自动放行。"
+        geminiDecision.toolTip = "非高危且未命中白名单时调用 Google Gemini Decisions（默认 gemini-decision-2）审核，记录调用日志；不可用时可回退本地黑名单。"
         jev.toolTip = "rules.json 未命中时将命令发给 Jev 审核，通过则自动点「允许」，未通过再弹窗。"
-        markedScripts.toolTip = "自动识别 Gemini 回复里以 # gemini-ax:run 开头的代码块，经 rules.json / Jev 审核后在本机执行。"
+        markedScripts.toolTip = "自动识别 Gemini 回复里以 # gemini-ax:run 开头的代码块，经 rules.json / Gemini Decisions / 本地黑名单 / Jev 审核后在本机执行。"
         menu.addItem(status)
         menu.addItem(.separator())
         menu.addItem(review)
+        menu.addItem(openDecisionLog)
         menu.addItem(openLastLog)
         let ruleSettings = NSMenuItem(title: "授权规则", action: nil, keyEquivalent: "")
         let ruleMenu = NSMenu(title: ruleSettings.title)
@@ -69,8 +78,14 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ruleMenu.addItem(openRules)
         ruleMenu.addItem(.separator())
         ruleMenu.addItem(auto)
+        ruleMenu.addItem(safeByDefault)
+        ruleMenu.addItem(geminiDecision)
         ruleMenu.addItem(jev)
         ruleMenu.addItem(markedScripts)
+        ruleMenu.addItem(.separator())
+        let chooseGeminiConfig = NSMenuItem(title: "选择 Gemini API Key 文件…", action: #selector(selectGeminiDecisionConfiguration), keyEquivalent: "")
+        chooseGeminiConfig.target = self
+        ruleMenu.addItem(chooseGeminiConfig)
         let chooseJevConfig = NSMenuItem(title: "选择 Jev 配置文件…", action: #selector(selectJevConfiguration), keyEquivalent: "")
         chooseJevConfig.target = self
         ruleMenu.addItem(chooseJevConfig)
@@ -91,7 +106,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        jevRequest?.task.cancel()
+        reviewRequest?.task.cancel()
         unreadableNoticeWork?.cancel()
         stabilityCheckWork?.cancel()
         monitor?.stopObserving()
@@ -125,12 +140,28 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modifyRules { $0.autoAllowBuiltInDiagnostics.toggle() }
     }
 
+    @objc private func toggleSafeByDefault() {
+        modifyRules { $0.autoAllowSafeByDefault = !$0.safeByDefaultEnabled }
+    }
+
+    @objc private func toggleGeminiDecision() {
+        modifyRules { $0.geminiDecisionEnabled = !$0.isGeminiDecisionEnabled }
+    }
+
     @objc private func toggleJev() {
         modifyRules { $0.jevEnabled.toggle() }
     }
 
     @objc private func toggleMarkedScripts() {
         modifyRules { $0.autoRunMarkedScripts = !$0.markedScriptsEnabled }
+    }
+
+    @objc private func openDecisionReviewLog() {
+        if FileManager.default.fileExists(atPath: DecisionAuditLog.logFile.path) {
+            NSWorkspace.shared.open(DecisionAuditLog.logFile)
+        } else {
+            updateStatus("暂无决策模型调用日志")
+        }
     }
 
     @objc private func openLastScriptLog() {
@@ -144,6 +175,23 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openRulesFile() {
         if !NSWorkspace.shared.open(ApprovalRules.file) {
             updateStatus("无法打开规则 JSON，请检查文件")
+        }
+    }
+
+    @objc private func selectGeminiDecisionConfiguration() {
+        let picker = NSOpenPanel()
+        picker.message = "请选择含 GEMINI_API_KEY 的 .env 文件"
+        picker.showsHiddenFiles = true
+        guard picker.runModal() == .OK, let chosen = picker.url else { return }
+        guard GeminiDecisionReview.apiKey(in: chosen, allowEnvironmentFallback: false) != nil else {
+            let alert = NSAlert()
+            alert.messageText = "此文件没有可读取的 GEMINI_API_KEY"
+            alert.runModal()
+            return
+        }
+        modifyRules {
+            $0.geminiDecisionConfigurationPath = chosen.path
+            $0.geminiDecisionEnabled = true
         }
     }
 
@@ -172,6 +220,8 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateRuleMenu() {
         auto.state = rules?.autoAllowBuiltInDiagnostics == true ? .on : .off
+        safeByDefault.state = rules?.safeByDefaultEnabled == true ? .on : .off
+        geminiDecision.state = rules?.isGeminiDecisionEnabled == true ? .on : .off
         jev.state = rules?.jevEnabled == true ? .on : .off
         markedScripts.state = rules?.markedScriptsEnabled == true ? .on : .off
     }
@@ -179,7 +229,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func reloadRules() {
         let current = try? ApprovalRules.load()
         if current != rules {
-            cancelJev()
+            cancelReviewRequest()
             rules = current
             updateRuleMenu()
         }
@@ -204,9 +254,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func cancelJev() {
-        jevRequest?.task.cancel()
-        jevRequest = nil
+    private func cancelReviewRequest() {
+        reviewRequest?.task.cancel()
+        reviewRequest = nil
     }
 
     private func connect(force: Bool = false) {
@@ -216,7 +266,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !force && pid != nil && pid == activePID && monitor != nil { return }
 
         monitor?.stopObserving()
-        cancelJev()
+        cancelReviewRequest()
         monitor = nil
         activePID = nil
         pendingCount = 0
@@ -260,8 +310,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         review.isHidden = pendingCount == 0
         review.isEnabled = monitor != nil && !busy
         auto.isEnabled = !busy && rules != nil
+        safeByDefault.isEnabled = !busy && rules != nil
+        geminiDecision.isEnabled = !busy && rules != nil
         jev.isEnabled = !busy && rules != nil
         markedScripts.isEnabled = !busy && rules != nil
+        openDecisionLog.isEnabled = true
         openLastLog.isHidden = !FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path)
         guard let button = statusItem.button else { return }
         let icon = pendingCount > 0 ? pendingIcon : idleIcon
@@ -302,8 +355,8 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentedReviews.removeAll { old in !reviews.contains(where: old.matches) }
         attemptedReviews.removeAll { old in !reviews.contains(where: old.matches) }
         let unreadable = cardCount > cardReviews.count
-        if let request = jevRequest, !reviews.contains(where: request.candidate.matches) {
-            cancelJev()
+        if let request = reviewRequest, !reviews.contains(where: request.candidate.matches) {
+            cancelReviewRequest()
         }
         if !unreadable {
             unreadableNoticeDismissed = false
@@ -333,8 +386,8 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         guard panel == nil else { return }
-        if jevRequest != nil {
-            updateStatus("Jev 正在审核命令…")
+        if let request = reviewRequest {
+            updateStatus("\(request.provider) 正在审核命令…")
             return
         }
         if unreadable && !unreadableNoticeDismissed {
@@ -359,11 +412,29 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             if !presentedReviews.contains(where: candidate.matches) {
+                if let rules, rules.shouldReviewWithGeminiDecision(candidate.command) {
+                    reviewWithGeminiDecision(candidate, rules: rules)
+                    return
+                }
+                if rules?.allowsByLocalBlacklist(candidate.command) == true {
+                    DecisionAuditLog.record(provider: "local-blacklist", model: "rules", outcome: "APPROVED",
+                                            command: candidate.command)
+                    submitApproval(candidate, trigger: .automatic)
+                    return
+                }
                 if let rules, rules.shouldReviewWithJev(candidate.command) {
                     reviewWithJev(candidate, rules: rules)
                     return
                 }
-                showReview(candidate)
+                let notice: String?
+                if let reason = rules?.highRiskReason(for: candidate.command) {
+                    DecisionAuditLog.record(provider: "local-blacklist", model: "rules", outcome: "BLOCKED",
+                                            command: candidate.command, reason: reason)
+                    notice = "命中本地高危黑名单（\(reason)），请人工核对下方命令。"
+                } else {
+                    notice = nil
+                }
+                showReview(candidate, notice: notice)
                 return
             }
         }
@@ -393,7 +464,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             panel.orderFrontRegardless()
             return
         }
-        cancelJev()
+        cancelReviewRequest()
         manualReviewRequested = true
         updateStatus("正在读取当前命令…")
         monitor.scheduleScan()
@@ -407,6 +478,49 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func reviewWithGeminiDecision(_ candidate: CommandReview, rules initialRules: ApprovalRules) {
+        let id = UUID()
+        let configuration = GeminiDecisionReview.configurationURL(at: initialRules.geminiDecisionConfigurationPath)
+        let model = initialRules.effectiveGeminiDecisionModel
+        let threshold = initialRules.effectiveGeminiDecisionThreshold
+        let instructions = initialRules.geminiDecisionInstructions
+        updateStatus("Gemini Decisions 正在审核命令…")
+        let task = Task { @MainActor [weak self] in
+            let result = await GeminiDecisionReview.review(command: candidate.command, configuration: configuration,
+                                                           model: model, threshold: threshold,
+                                                           instructions: instructions)
+            guard let self, self.reviewRequest?.id == id else { return }
+            self.reviewRequest = nil
+            self.reloadRules()
+            if self.rules?.allows(candidate.command) == true {
+                self.submitApproval(candidate, trigger: .automatic)
+            } else if case .approved = result.decision, let rules = self.rules,
+                      rules.shouldReviewWithGeminiDecision(candidate.command),
+                      GeminiDecisionReview.configurationURL(at: rules.geminiDecisionConfigurationPath) == configuration {
+                self.submitApproval(candidate, trigger: .automatic)
+            } else if case .unavailable(let reason) = result.decision,
+                      self.rules?.allowsByLocalBlacklist(candidate.command) == true {
+                DecisionAuditLog.record(provider: "local-blacklist", model: "fallback", outcome: "APPROVED",
+                                        command: candidate.command,
+                                        reason: "Gemini Decisions 不可用(\(reason))，已回退本地黑名单放行")
+                self.submitApproval(candidate, trigger: .automatic)
+            } else {
+                let notice: String
+                switch result.decision {
+                case .rejected(let score):
+                    notice = "Gemini Decisions（\(result.model)）未通过审核（安全分 \(String(format: "%.2f", score))，耗时 \(result.latencyMs)ms），请人工核对下方命令。"
+                case .unavailable(let reason):
+                    notice = "Gemini Decisions 审核不可用（\(reason)），请人工核对下方命令。"
+                case .approved:
+                    notice = "规则已变更，请人工核对下方命令。"
+                }
+                self.updateStatus("\(self.pendingCount) 条 Gemini 命令待审核")
+                self.showReview(candidate, notice: notice)
+            }
+        }
+        reviewRequest = (id, "Gemini Decisions", candidate, task)
+    }
+
     private func reviewWithJev(_ candidate: CommandReview, rules initialRules: ApprovalRules) {
         let id = UUID()
         let configuration = JevReview.configurationURL(at: initialRules.jevConfigurationPath)
@@ -416,8 +530,8 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let task = Task { @MainActor [weak self] in
             let decision = await JevReview.review(command: candidate.command, configuration: configuration,
                                                   threshold: threshold, instructions: instructions)
-            guard let self, self.jevRequest?.id == id else { return }
-            self.jevRequest = nil
+            guard let self, self.reviewRequest?.id == id else { return }
+            self.reviewRequest = nil
             self.reloadRules()
             if self.rules?.allows(candidate.command) == true {
                 self.submitApproval(candidate, trigger: .automatic)
@@ -442,7 +556,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.showReview(candidate, notice: notice)
             }
         }
-        jevRequest = (id, candidate, task)
+        reviewRequest = (id, "Jev", candidate, task)
     }
 
     private func executeLocalScript(_ candidate: CommandReview, trigger: ApprovalTrigger) {

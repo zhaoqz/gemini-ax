@@ -142,14 +142,324 @@ enum JevReview {
         let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
+            let started = Date()
             let (data, response) = try await session.data(for: request)
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
             guard !Task.isCancelled else { return .unavailable(reason: "已取消") }
             guard let http = response as? HTTPURLResponse else {
+                DecisionAuditLog.record(provider: "jev", model: "jev-latest", outcome: "UNAVAILABLE",
+                                        command: command, threshold: threshold, latencyMs: latencyMs, reason: "无效网络响应")
                 return .unavailable(reason: "无效网络响应")
             }
-            return evaluate(data, status: http.statusCode, threshold: threshold)
+            let decision = evaluate(data, status: http.statusCode, threshold: threshold)
+            switch decision {
+            case .approved(let score):
+                DecisionAuditLog.record(provider: "jev", model: "jev-latest", outcome: "APPROVED",
+                                        command: command, score: score, threshold: threshold, latencyMs: latencyMs)
+            case .rejected(let score):
+                DecisionAuditLog.record(provider: "jev", model: "jev-latest", outcome: "REJECTED",
+                                        command: command, score: score, threshold: threshold, latencyMs: latencyMs)
+            case .unavailable(let reason):
+                DecisionAuditLog.record(provider: "jev", model: "jev-latest", outcome: "UNAVAILABLE",
+                                        command: command, threshold: threshold, latencyMs: latencyMs, reason: reason)
+            }
+            return decision
         } catch {
+            DecisionAuditLog.record(provider: "jev", model: "jev-latest", outcome: "UNAVAILABLE",
+                                    command: command, threshold: threshold, reason: "请求超时或网络异常")
             return .unavailable(reason: "请求超时或网络异常")
+        }
+    }
+}
+
+enum GeminiDecisionReview {
+    private static let endpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!
+    private static let questionID = "safe_to_auto_allow"
+    static let defaultModel = "gemini-decision-2"
+    static let defaultThreshold = 0.80
+    static let defaultTrueDescription = """
+        Normal development, build, test, debugging, file editing, local git, non-force git push,
+        standard deploy/health-check commands (such as curl or wrangler), temporary /tmp cleanup,
+        or safe ADB inspection/install workflows.
+        """
+    static let defaultFalseDescription = """
+        Destructive, irreversible, privilege-escalating, or secret-exfiltrating commands, such as
+        deleting non-temp user/project/system files, sudo/su, git reset --hard, git push --force,
+        piping remote scripts to a shell, reading ~/.ssh or Keychain secrets, or dropping databases.
+        """
+
+    struct ReviewResult: Equatable {
+        let decision: JevReview.Decision
+        let confidence: Double?
+        let inputTokens: Int?
+        let latencyMs: Int
+        let model: String
+    }
+
+    private struct RequestBody: Encodable {
+        struct Criteria: Encodable {
+            let true_description: String
+            let false_description: String
+        }
+        struct Question: Encodable {
+            let type = "noul"
+            let instructions: String
+            let criteria: Criteria?
+        }
+        let model: String
+        let input: String
+        let questions: [String: Question]
+    }
+
+    private struct Reply: Decodable {
+        struct Answer: Decodable {
+            let type: String
+            let noul: Double
+            let confidence: Double?
+        }
+        struct Usage: Decodable {
+            let total_input_tokens: Int?
+            let total_output_tokens: Int?
+            let total_tokens: Int?
+        }
+        let answers: [String: Answer]
+        let usage: Usage?
+    }
+
+    private struct APIErrorReply: Decodable {
+        struct Body: Decodable {
+            let message: String?
+            let status: String?
+        }
+        let error: Body?
+    }
+
+    static func request(for command: String, key: String, model: String = defaultModel,
+                        instructions: String = JevReview.defaultInstructions) throws -> URLRequest {
+        var request = URLRequest(url: endpoint, timeoutInterval: 8.0)
+        request.httpMethod = "POST"
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let inputText = "OS: macOS\nCommand:\n\(command)"
+        let question = RequestBody.Question(
+            instructions: instructions,
+            criteria: .init(true_description: defaultTrueDescription, false_description: defaultFalseDescription)
+        )
+        request.httpBody = try JSONEncoder().encode(
+            RequestBody(model: model, input: inputText, questions: [questionID: question])
+        )
+        return request
+    }
+
+    static func evaluate(_ data: Data, status: Int, threshold: Double = defaultThreshold,
+                         model: String = defaultModel, latencyMs: Int = 0) -> ReviewResult {
+        guard status == 200 else {
+            let apiMessage = (try? JSONDecoder().decode(APIErrorReply.self, from: data))?.error?.message
+            let detail = apiMessage.map { "HTTP \(status): \($0)" } ?? "HTTP \(status)"
+            return ReviewResult(decision: .unavailable(reason: detail), confidence: nil,
+                                inputTokens: nil, latencyMs: latencyMs, model: model)
+        }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              let answer = reply.answers[questionID], answer.type == "noul",
+              answer.noul.isFinite else {
+            return ReviewResult(decision: .unavailable(reason: "响应格式无法解析"), confidence: nil,
+                                inputTokens: nil, latencyMs: latencyMs, model: model)
+        }
+        let clampedThreshold = min(max(threshold, 0.5), 1.0)
+        let decision: JevReview.Decision = answer.noul >= clampedThreshold
+            ? .approved(score: answer.noul)
+            : .rejected(score: answer.noul)
+        let tokens = reply.usage?.total_input_tokens ?? reply.usage?.total_tokens
+        return ReviewResult(decision: decision, confidence: answer.confidence,
+                            inputTokens: tokens, latencyMs: latencyMs, model: model)
+    }
+
+    static func configurationURL(at path: String?) -> URL {
+        if let path { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Gemini AX/.env")
+    }
+
+    static func apiKey(in file: URL, allowEnvironmentFallback: Bool = true) -> String? {
+        if let values = try? String(contentsOf: file, encoding: .utf8) {
+            for rawLine in values.split(whereSeparator: \.isNewline) {
+                var line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("export ") {
+                    line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+                }
+                for prefix in ["GEMINI_API_KEY=", "GOOGLE_API_KEY="] where line.hasPrefix(prefix) {
+                    var key = String(line.dropFirst(prefix.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if (key.hasPrefix("\"") && key.hasSuffix("\"")) || (key.hasPrefix("'") && key.hasSuffix("'")) {
+                        key = String(key.dropFirst().dropLast())
+                    }
+                    if isValidKeyFormat(key) { return key }
+                }
+            }
+        }
+        guard allowEnvironmentFallback else { return nil }
+        for envName in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+            if let key = ProcessInfo.processInfo.environment[envName]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isValidKeyFormat(key) {
+                return key
+            }
+        }
+        return nil
+    }
+
+    private static func isValidKeyFormat(_ key: String) -> Bool {
+        key.count >= 16 && key.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+    }
+
+    static func review(command: String, configuration: URL, model: String = defaultModel,
+                       threshold: Double = defaultThreshold, instructions: String? = nil) async -> ReviewResult {
+        guard let key = apiKey(in: configuration) else {
+            let reason = "未配置有效 GEMINI_API_KEY"
+            DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "UNAVAILABLE",
+                                    command: command, threshold: threshold, reason: reason)
+            return ReviewResult(decision: .unavailable(reason: reason), confidence: nil,
+                                inputTokens: nil, latencyMs: 0, model: model)
+        }
+        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions! : JevReview.defaultInstructions
+        guard let request = try? request(for: command, key: key, model: model, instructions: prompt) else {
+            let reason = "请求构建失败"
+            DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "UNAVAILABLE",
+                                    command: command, threshold: threshold, reason: reason)
+            return ReviewResult(decision: .unavailable(reason: reason), confidence: nil,
+                                inputTokens: nil, latencyMs: 0, model: model)
+        }
+        guard !Task.isCancelled else {
+            return ReviewResult(decision: .unavailable(reason: "已取消"), confidence: nil,
+                                inputTokens: nil, latencyMs: 0, model: model)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 8.0
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let started = Date()
+        do {
+            let (data, response) = try await session.data(for: request)
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            guard !Task.isCancelled else {
+                return ReviewResult(decision: .unavailable(reason: "已取消"), confidence: nil,
+                                    inputTokens: nil, latencyMs: latencyMs, model: model)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                let reason = "无效网络响应"
+                DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "UNAVAILABLE",
+                                        command: command, threshold: threshold, latencyMs: latencyMs, reason: reason)
+                return ReviewResult(decision: .unavailable(reason: reason), confidence: nil,
+                                    inputTokens: nil, latencyMs: latencyMs, model: model)
+            }
+            let result = evaluate(data, status: http.statusCode, threshold: threshold, model: model, latencyMs: latencyMs)
+            switch result.decision {
+            case .approved(let score):
+                DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "APPROVED",
+                                        command: command, score: score, confidence: result.confidence,
+                                        threshold: threshold, latencyMs: latencyMs, inputTokens: result.inputTokens)
+            case .rejected(let score):
+                DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "REJECTED",
+                                        command: command, score: score, confidence: result.confidence,
+                                        threshold: threshold, latencyMs: latencyMs, inputTokens: result.inputTokens)
+            case .unavailable(let reason):
+                DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "UNAVAILABLE",
+                                        command: command, threshold: threshold, latencyMs: latencyMs,
+                                        inputTokens: result.inputTokens, reason: reason)
+            }
+            return result
+        } catch {
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            let reason = "请求超时或网络异常"
+            DecisionAuditLog.record(provider: "gemini-decisions", model: model, outcome: "UNAVAILABLE",
+                                    command: command, threshold: threshold, latencyMs: latencyMs, reason: reason)
+            return ReviewResult(decision: .unavailable(reason: reason), confidence: nil,
+                                inputTokens: nil, latencyMs: latencyMs, model: model)
+        }
+    }
+}
+
+enum DecisionAuditLog {
+    static let logFile = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Gemini AX/decision-review.log")
+    private static let queue = DispatchQueue(label: "GeminiAX.decision-audit-log")
+    private static let maxFileBytes = 1_048_576
+    private static let keepLinesOnRotate = 500
+
+    static func formatEntry(timestamp: Date = Date(), provider: String, model: String, outcome: String,
+                            command: String, score: Double? = nil, confidence: Double? = nil,
+                            threshold: Double? = nil, latencyMs: Int? = nil, inputTokens: Int? = nil,
+                            reason: String? = nil) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var parts = [
+            "[\(formatter.string(from: timestamp))]",
+            "provider=\(provider)",
+            "model=\(model)",
+            "outcome=\(outcome)",
+        ]
+        if let score { parts.append(String(format: "score=%.3f", score)) }
+        if let confidence { parts.append(String(format: "conf=%.3f", confidence)) }
+        if let threshold { parts.append(String(format: "threshold=%.2f", threshold)) }
+        if let latencyMs { parts.append("latency_ms=\(latencyMs)") }
+        if let inputTokens { parts.append("tokens=\(inputTokens)") }
+        if let reason, !reason.isEmpty {
+            parts.append("reason=\"\(sanitize(reason, limit: 160))\"")
+        }
+        parts.append("cmd=\"\(sanitize(command, limit: 300))\"")
+        return parts.joined(separator: " ")
+    }
+
+    static func record(provider: String, model: String, outcome: String, command: String,
+                       score: Double? = nil, confidence: Double? = nil, threshold: Double? = nil,
+                       latencyMs: Int? = nil, inputTokens: Int? = nil, reason: String? = nil) {
+        let line = formatEntry(provider: provider, model: model, outcome: outcome, command: command,
+                               score: score, confidence: confidence, threshold: threshold,
+                               latencyMs: latencyMs, inputTokens: inputTokens, reason: reason)
+        axLog.notice("\(line, privacy: .public)")
+        queue.async {
+            appendLine(line, to: logFile)
+        }
+    }
+
+    private static func sanitize(_ text: String, limit: Int) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " \\n ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if collapsed.count <= limit { return collapsed }
+        return String(collapsed.prefix(limit)) + "..."
+    }
+
+    private static func appendLine(_ line: String, to file: URL) {
+        do {
+            let dir = file.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let payload = Data((line + "\n").utf8)
+            if FileManager.default.fileExists(atPath: file.path) {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                   let size = attrs[.size] as? Int, size > maxFileBytes,
+                   let existing = try? String(contentsOf: file, encoding: .utf8) {
+                    let tail = existing.split(whereSeparator: \.isNewline).suffix(keepLinesOnRotate)
+                    let trimmed = (tail.map(String.init) + [line]).joined(separator: "\n") + "\n"
+                    try trimmed.write(to: file, atomically: true, encoding: .utf8)
+                } else {
+                    let handle = try FileHandle(forWritingTo: file)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: payload)
+                }
+            } else {
+                try payload.write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            }
+        } catch {
+            axLog.notice("Failed to write decision audit log")
         }
     }
 }
